@@ -140,3 +140,40 @@ func TestT1AndT2DoNotWaitOnTheDevice(t *testing.T) {
 		t.Fatalf("T1/T2 read the device %d time(s); they read the cache only", len(dev.reads))
 	}
 }
+
+const rsPower = "Device.Services.FAPService.1.CellConfig.LTE.RAN.RF.ReferenceSignalPower"
+
+// TestSnapshotsReadDevicesConcurrently (#443-Z5): the agent has one worker loop, and a snapshot
+// round that waited on each device in turn held it for up to 10 s per device, starving the T3 tick
+// it shares the loop with. One round now costs about one device's wait.
+func TestSnapshotsReadDevicesConcurrently(t *testing.T) {
+	c, store, ids := newT3Collector(t, 4)
+	dev := &fakeDevice{store: store, delay: 200 * time.Millisecond, answer: map[string]string{rsPower: "-10"}}
+	c.reader = dev
+
+	start := time.Now()
+	got := c.Snapshots(context.Background(), ids)
+	if took := time.Since(start); took > 600*time.Millisecond {
+		t.Fatalf("4 devices took %s: the snapshot reads ran one after another", took)
+	}
+	for _, id := range ids {
+		if got[id][rsPower] != "-10" {
+			t.Fatalf("snapshot of %s = %v, want the fresh value", id, got[id])
+		}
+	}
+}
+
+func TestSnapshotFallsBackToTheCacheAndSkipsDevicesNeverOnboarded(t *testing.T) {
+	c, store, ids := newT3Collector(t, 1)
+	store.CacheParam(ids[0], rsPower, "-12")
+	dev := &fakeDevice{store: store} // does not answer
+	c.reader = dev
+
+	got := c.Snapshots(context.Background(), []string{ids[0], "never-onboarded"})
+	if got[ids[0]][rsPower] != "-12" {
+		t.Fatalf("snapshot = %v, want the cached value", got[ids[0]])
+	}
+	if len(got["never-onboarded"]) != 0 || len(dev.reads) != 1 {
+		t.Fatalf("a device never onboarded must not be read: reads=%v snapshot=%v", dev.reads, got["never-onboarded"])
+	}
+}

@@ -35,16 +35,14 @@ const (
 
 var inventoryStatusPaths = []string{pathRFTxStatus, pathOpState, pathLANIP, pathWANIP}
 
-// snapshotAwait bounds how long a config snapshot waits for a fresh device read
-// before falling back to the last cached values.
-const snapshotAwait = 10 * time.Second
-
-// t3ReadAwait bounds how long a T3 cycle waits for each device's fresh read
-// before reporting the cached values; t3ReadConcurrency bounds how many devices
-// are read at once, so one cycle costs about one await, not one per device.
+// readAwait bounds how long a T3 read or a config snapshot waits for each
+// device's fresh answer before using the last cached values; readConcurrency
+// bounds how many devices are read at once. The agent has ONE worker loop, so a
+// round must cost about one await, not one per device: waiting on devices in
+// turn held the loop for minutes and starved the T3 tick (#443-Z5).
 const (
-	t3ReadAwait       = 10 * time.Second
-	t3ReadConcurrency = 16
+	readAwait       = 10 * time.Second
+	readConcurrency = 16
 )
 
 // deviceReader reads a device now (cwmp.Server.ReadFresh). A field so tests can
@@ -258,48 +256,73 @@ func (c *Collector) CollectTier(ctx context.Context, tier int) ([]cloud.MetricSa
 	return samples, alarms, nil
 }
 
-// readFresh reads paths on every device at once, each bounded by t3ReadAwait. A device that does
-// not answer in time keeps its cached values; its read stays queued and lands in the cache on its
-// next session.
-func (c *Collector) readFresh(devices []cloud.InventoryItem, paths []string) {
-	sem := make(chan struct{}, t3ReadConcurrency)
+// forEachDevice runs fn for every id, at most readConcurrency at once, and waits for all.
+func forEachDevice(ids []string, fn func(id string)) {
+	sem := make(chan struct{}, readConcurrency)
 	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var missed []string
-	for _, d := range devices {
+	for _, id := range ids {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(id string) {
 			defer func() { <-sem; wg.Done() }()
-			if !c.reader.ReadFresh(id, paths, t3ReadAwait) {
-				mu.Lock()
-				missed = append(missed, id)
-				mu.Unlock()
-			}
-		}(d.CWMPID)
+			fn(id)
+		}(id)
 	}
 	wg.Wait()
-	if len(missed) > 0 {
+}
+
+// readPaths reads paths fresh on every device at once, each bounded by readAwait, and returns the
+// devices that did not answer in time. Those keep their cached values; the read stays queued and
+// lands in the cache on the device's next session.
+func (c *Collector) readPaths(ids []string, paths []string) []string {
+	var mu sync.Mutex
+	var missed []string
+	forEachDevice(ids, func(id string) {
+		if !c.reader.ReadFresh(id, paths, readAwait) {
+			mu.Lock()
+			missed = append(missed, id)
+			mu.Unlock()
+		}
+	})
+	return missed
+}
+
+// readFresh is the T3 read: every device's tier-3 metric and alarm paths, fresh.
+func (c *Collector) readFresh(devices []cloud.InventoryItem, paths []string) {
+	ids := make([]string, len(devices))
+	for i, d := range devices {
+		ids[i] = d.CWMPID
+	}
+	if missed := c.readPaths(ids, paths); len(missed) > 0 {
 		log.Printf("T3 read: %d of %d device(s) did not answer within %s, reporting cached values: %v",
-			len(missed), len(devices), t3ReadAwait, missed)
+			len(missed), len(ids), readAwait, missed)
 	}
 }
 
-// Snapshot reads the managed configuration catalogue for a device, preferring a
-// fresh device read and falling back to the last cached values. The worker skips
-// publishing an all-empty result. The read is routed by cwmp_id (per-device
-// session), never by IP — several devices can share one source IP and the
+// Snapshots reads the managed configuration catalogue of every device at once, preferring a
+// fresh device read and falling back to the last cached values. A device never onboarded maps
+// to an empty snapshot, which the worker skips like any all-empty result. Reads are routed by
+// cwmp_id (per-device session), never by IP: several devices can share one source IP and the
 // answering device must be the one the snapshot is published under.
-func (c *Collector) Snapshot(ctx context.Context, cwmpID string) (map[string]any, error) {
-	if c.acs.Store().DeviceIP(cwmpID) == "" {
-		// Never onboarded — nothing to read.
-		return map[string]any{}, nil
+func (c *Collector) Snapshots(ctx context.Context, cwmpIDs []string) map[string]map[string]any {
+	onboarded := make([]string, 0, len(cwmpIDs))
+	for _, id := range cwmpIDs {
+		if c.acs.Store().DeviceIP(id) != "" {
+			onboarded = append(onboarded, id)
+		}
 	}
-	res, ok := c.acs.RequestAndAwait(cwmpID, cwmp.Task{Type: cwmp.TaskGPV, Paths: SnapshotPaths, CommandID: "snapshot:" + cwmpID}, snapshotAwait)
-	if ok && len(res.Params) > 0 {
-		return ToAnyMap(res.Params), nil
+	if missed := c.readPaths(onboarded, SnapshotPaths); len(missed) > 0 {
+		log.Printf("snapshot: %d of %d device(s) did not answer within %s, using cached values: %v",
+			len(missed), len(onboarded), readAwait, missed)
 	}
-	return ToAnyMap(c.acs.Store().GetParams(cwmpID, SnapshotPaths)), nil
+	out := make(map[string]map[string]any, len(cwmpIDs))
+	for _, id := range cwmpIDs {
+		out[id] = map[string]any{}
+	}
+	for _, id := range onboarded {
+		out[id] = ToAnyMap(c.acs.Store().GetParams(id, SnapshotPaths))
+	}
+	return out
 }
 
 // DrainFTP hands off the queued FTP events with their uploads' seen-marks.

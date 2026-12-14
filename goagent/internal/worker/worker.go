@@ -238,12 +238,14 @@ func (w *Worker) pushSnapshots(ctx context.Context) {
 		log.Printf("snapshot inventory failed: %v", err)
 		return
 	}
+	ids := make([]string, len(devices))
+	for i, d := range devices {
+		ids[i] = d.CWMPID
+	}
+	// All devices are read at once (collector.Snapshots): this runs on the single worker loop.
+	snapshots := w.col.Snapshots(ctx, ids)
 	for _, d := range devices {
-		params, err := w.col.Snapshot(ctx, d.CWMPID)
-		if err != nil {
-			log.Printf("snapshot failed for %s: %v", d.CWMPID, err)
-			continue
-		}
+		params := snapshots[d.CWMPID]
 		if len(params) == 0 {
 			// A read can be queued before the device dials in. Do not let an
 			// empty response replace the last usable cloud snapshot.
