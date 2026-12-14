@@ -50,12 +50,14 @@ func TestBuildAlarms(t *testing.T) {
 		"Device.FaultMgmt.CurrentAlarm.1.EventType":         "linkDown",
 		"Device.FaultMgmt.CurrentAlarm.1.PerceivedSeverity": "Major",
 		"Device.FaultMgmt.CurrentAlarm.1.SpecificProblem":   "S1 link down",
+		"Device.FaultMgmt.CurrentAlarm.1.ProbableCause":     "Loss of Signal",
 	}
 	alarms := buildAlarms("NANO-1", "2026-06-17T00:00:00Z", raw)
 	if len(alarms) != 1 {
 		t.Fatalf("alarms = %d", len(alarms))
 	}
-	if alarms[0].Severity != "major" || alarms[0].AlarmType != "linkDown" || !alarms[0].Active {
+	if alarms[0].Severity != "major" || alarms[0].AlarmType != "linkDown" || !alarms[0].Active ||
+		alarms[0].ProbableCause != "Loss of Signal" {
 		t.Fatalf("unexpected alarm: %+v", alarms[0])
 	}
 }

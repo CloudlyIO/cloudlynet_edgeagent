@@ -130,11 +130,12 @@ func rrcSuccessPct(raw map[string]any) (float64, bool) {
 
 // alarmReadPaths returns the bounded set of FaultMgmt.CurrentAlarm paths to GPV (T3).
 func alarmReadPaths() []string {
-	paths := make([]string, 0, maxAlarmRows*4+1)
+	paths := make([]string, 0, maxAlarmRows*5+1)
 	paths = append(paths, "Device.FaultMgmt.CurrentAlarmNumberOfEntries")
 	for i := 1; i <= maxAlarmRows; i++ {
 		base := fmt.Sprintf("Device.FaultMgmt.CurrentAlarm.%d.", i)
-		paths = append(paths, base+"EventType", base+"PerceivedSeverity", base+"EventTime", base+"SpecificProblem")
+		paths = append(paths, base+"EventType", base+"PerceivedSeverity", base+"EventTime", base+"SpecificProblem",
+			base+"ProbableCause")
 	}
 	return paths
 }
@@ -161,6 +162,9 @@ func buildAlarms(cwmpID, ts string, raw map[string]any) []cloud.AlarmItem {
 		}
 		if msg, ok := raw[base+"SpecificProblem"]; ok {
 			item.Message = fmt.Sprint(msg)
+		}
+		if cause, ok := raw[base+"ProbableCause"]; ok {
+			item.ProbableCause = fmt.Sprint(cause)
 		}
 		out = append(out, item)
 	}
