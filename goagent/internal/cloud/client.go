@@ -66,12 +66,13 @@ type EventItem struct {
 }
 
 type AlarmItem struct {
-	CWMPID    string `json:"cwmp_id"`
-	Timestamp string `json:"ts"`
-	Severity  string `json:"severity"`
-	AlarmType string `json:"alarm_type,omitempty"`
-	Message   string `json:"message,omitempty"`
-	Active    bool   `json:"active"`
+	CWMPID        string `json:"cwmp_id"`
+	Timestamp     string `json:"ts"`
+	Severity      string `json:"severity"`
+	AlarmType     string `json:"alarm_type,omitempty"`
+	Message       string `json:"message,omitempty"`
+	ProbableCause string `json:"probable_cause,omitempty"`
+	Active        bool   `json:"active"`
 }
 
 type TelemetryRequest struct {

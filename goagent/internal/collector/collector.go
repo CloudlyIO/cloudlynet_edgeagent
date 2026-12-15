@@ -35,9 +35,21 @@ const (
 
 var inventoryStatusPaths = []string{pathRFTxStatus, pathOpState, pathLANIP, pathWANIP}
 
-// snapshotAwait bounds how long a config snapshot waits for a fresh device read
-// before falling back to the last cached values.
-const snapshotAwait = 10 * time.Second
+// readAwait bounds how long a T3 read or a config snapshot waits for each
+// device's fresh answer before using the last cached values; readConcurrency
+// bounds how many devices are read at once. The agent has ONE worker loop, so a
+// round must cost about one await, not one per device: waiting on devices in
+// turn held the loop for minutes and starved the T3 tick (#443-Z5).
+const (
+	readAwait       = 10 * time.Second
+	readConcurrency = 16
+)
+
+// deviceReader reads a device now (cwmp.Server.ReadFresh). A field so tests can
+// stand in for the device.
+type deviceReader interface {
+	ReadFresh(deviceID string, paths []string, timeout time.Duration) bool
+}
 
 // SnapshotPaths is the curated managed-parameter catalogue shown by the NanoLink Config
 // tab. It is an alias for the GENERATED ManagedPaths (see managed_paths.go), which is
@@ -87,6 +99,7 @@ type IngestLedger interface {
 // Informs + GPV responses) and parses NanoLink FTP log archives into events.
 type Collector struct {
 	acs    *cwmp.Server
+	reader deviceReader
 	rules  *rules.Engine
 	ftpDir string
 	ledger IngestLedger
@@ -146,7 +159,7 @@ func (b FTPBatch) MarksIn(start, end int) []buffer.FTPMark {
 }
 
 func New(acs *cwmp.Server, ruleEngine *rules.Engine, ftpDir string) *Collector {
-	return &Collector{acs: acs, rules: ruleEngine, ftpDir: ftpDir, seenPaths: map[string]buffer.FTPStamp{}, deferred: map[string]int{}, parseFails: map[string]int{}}
+	return &Collector{acs: acs, reader: acs, rules: ruleEngine, ftpDir: ftpDir, seenPaths: map[string]buffer.FTPStamp{}, deferred: map[string]int{}, parseFails: map[string]int{}}
 }
 
 // UseIngestLedger makes FTP ingest progress survive restarts: it loads the
@@ -198,25 +211,31 @@ func (c *Collector) Inventory(ctx context.Context) ([]cloud.InventoryItem, error
 }
 
 // CollectTier reads a tier's canonical metric keys (and, for T3, FaultMgmt alarms) for every
-// NanoLink from the cached parameter store, and queues a fresh GPV read so the cache is current
-// next cycle. Devices with no readable metric for the tier are skipped so empty samples are not
-// pushed. Alarms are only collected for T3.
+// NanoLink from the cached parameter store. Devices with no readable metric for the tier are
+// skipped so empty samples are not pushed. Alarms are only collected for T3.
+//
+// T3 reads every device fresh first (readFresh), so its batch carries the alarm table as of this
+// cycle: smo_sim treats that table as complete and clears whatever is missing from it, and an
+// alarm reaches the cloud within one T3 cycle (#443-Z5). T1/T2 read the cache and queue a GPV
+// so it is current next cycle; they are not worth a connection request every 30 s.
 func (c *Collector) CollectTier(ctx context.Context, tier int) ([]cloud.MetricSample, []cloud.AlarmItem, error) {
 	devices, err := c.Inventory(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
 	readPaths := tierReadPaths(tier)
 	if tier == 3 {
 		readPaths = append(readPaths, alarmReadPaths()...)
+		c.readFresh(devices, readPaths)
 	}
+	now := time.Now().UTC().Format(time.RFC3339)
 	samples := make([]cloud.MetricSample, 0, len(devices))
 	var alarms []cloud.AlarmItem
 	for _, d := range devices {
 		raw := ToAnyMap(c.acs.Store().GetParams(d.CWMPID, readPaths))
-		// Queue a fresh device read for the next collection cycle.
-		c.acs.Refresh(d.CWMPID, readPaths)
+		if tier != 3 {
+			c.acs.Refresh(d.CWMPID, readPaths)
+		}
 		metrics := buildMetrics(tier, raw)
 		// Fall back to inventory-derived liveness for T1 when the cache omits them.
 		if tier == 1 {
@@ -237,21 +256,73 @@ func (c *Collector) CollectTier(ctx context.Context, tier int) ([]cloud.MetricSa
 	return samples, alarms, nil
 }
 
-// Snapshot reads the managed configuration catalogue for a device, preferring a
-// fresh device read and falling back to the last cached values. The worker skips
-// publishing an all-empty result. The read is routed by cwmp_id (per-device
-// session), never by IP — several devices can share one source IP and the
+// forEachDevice runs fn for every id, at most readConcurrency at once, and waits for all.
+func forEachDevice(ids []string, fn func(id string)) {
+	sem := make(chan struct{}, readConcurrency)
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(id string) {
+			defer func() { <-sem; wg.Done() }()
+			fn(id)
+		}(id)
+	}
+	wg.Wait()
+}
+
+// readPaths reads paths fresh on every device at once, each bounded by readAwait, and returns the
+// devices that did not answer in time. Those keep their cached values; the read stays queued and
+// lands in the cache on the device's next session.
+func (c *Collector) readPaths(ids []string, paths []string) []string {
+	var mu sync.Mutex
+	var missed []string
+	forEachDevice(ids, func(id string) {
+		if !c.reader.ReadFresh(id, paths, readAwait) {
+			mu.Lock()
+			missed = append(missed, id)
+			mu.Unlock()
+		}
+	})
+	return missed
+}
+
+// readFresh is the T3 read: every device's tier-3 metric and alarm paths, fresh.
+func (c *Collector) readFresh(devices []cloud.InventoryItem, paths []string) {
+	ids := make([]string, len(devices))
+	for i, d := range devices {
+		ids[i] = d.CWMPID
+	}
+	if missed := c.readPaths(ids, paths); len(missed) > 0 {
+		log.Printf("T3 read: %d of %d device(s) did not answer within %s, reporting cached values: %v",
+			len(missed), len(ids), readAwait, missed)
+	}
+}
+
+// Snapshots reads the managed configuration catalogue of every device at once, preferring a
+// fresh device read and falling back to the last cached values. A device never onboarded maps
+// to an empty snapshot, which the worker skips like any all-empty result. Reads are routed by
+// cwmp_id (per-device session), never by IP: several devices can share one source IP and the
 // answering device must be the one the snapshot is published under.
-func (c *Collector) Snapshot(ctx context.Context, cwmpID string) (map[string]any, error) {
-	if c.acs.Store().DeviceIP(cwmpID) == "" {
-		// Never onboarded — nothing to read.
-		return map[string]any{}, nil
+func (c *Collector) Snapshots(ctx context.Context, cwmpIDs []string) map[string]map[string]any {
+	onboarded := make([]string, 0, len(cwmpIDs))
+	for _, id := range cwmpIDs {
+		if c.acs.Store().DeviceIP(id) != "" {
+			onboarded = append(onboarded, id)
+		}
 	}
-	res, ok := c.acs.RequestAndAwait(cwmpID, cwmp.Task{Type: cwmp.TaskGPV, Paths: SnapshotPaths, CommandID: "snapshot:" + cwmpID}, snapshotAwait)
-	if ok && len(res.Params) > 0 {
-		return ToAnyMap(res.Params), nil
+	if missed := c.readPaths(onboarded, SnapshotPaths); len(missed) > 0 {
+		log.Printf("snapshot: %d of %d device(s) did not answer within %s, using cached values: %v",
+			len(missed), len(onboarded), readAwait, missed)
 	}
-	return ToAnyMap(c.acs.Store().GetParams(cwmpID, SnapshotPaths)), nil
+	out := make(map[string]map[string]any, len(cwmpIDs))
+	for _, id := range cwmpIDs {
+		out[id] = map[string]any{}
+	}
+	for _, id := range onboarded {
+		out[id] = ToAnyMap(c.acs.Store().GetParams(id, SnapshotPaths))
+	}
+	return out
 }
 
 // DrainFTP hands off the queued FTP events with their uploads' seen-marks.

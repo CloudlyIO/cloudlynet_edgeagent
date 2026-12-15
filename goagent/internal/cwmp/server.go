@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -52,6 +53,8 @@ type Server struct {
 	// from it — the cookie-less routing fallback. With one device per IP
 	// (production) this is exact; cookie routing disambiguates shared IPs.
 	byIP map[string]string
+	// readSeq numbers ReadFresh tasks so each waits for its own answer.
+	readSeq atomic.Uint64
 }
 
 // crSettings are the connection-request credentials used to trigger an
@@ -277,6 +280,31 @@ func (srv *Server) RequestAndAwait(deviceID string, t Task, timeout time.Duratio
 	srv.Enqueue(deviceID, t)
 	go srv.triggerCR(deviceID)
 	return srv.Await(deviceID, t.CommandID, timeout)
+}
+
+// ReadFresh GPVs paths on the device now: it queues the read, fires a connection request and
+// waits up to timeout for the answer. The answer's values land in the parameter cache (onGPV)
+// whether or not it comes in time, so the caller reads the cache either way and gets fresh values
+// when ok is true, the last known ones otherwise. Used by the T3 telemetry read (#443-Z5).
+//
+// Unlike RequestAndAwait it registers its waiter before queueing, so an answer can only miss it
+// by being late; a late answer is then dropped (see Session.deliver) instead of parked.
+func (srv *Server) ReadFresh(deviceID string, paths []string, timeout time.Duration) bool {
+	if len(paths) == 0 || srv.store.DeviceIP(deviceID) == "" {
+		return false
+	}
+	sess := srv.session(deviceID)
+	id := fmt.Sprintf("%s%d", readCommandPrefix, srv.readSeq.Add(1))
+	mine, release := sess.waitFor(id)
+	defer release()
+	sess.enqueue(Task{Type: TaskGPV, Paths: paths, CommandID: id})
+	go srv.triggerCR(deviceID)
+	select {
+	case <-mine:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
 }
 
 // Refresh queues a fire-and-forget GPV so the parameter cache is current on the

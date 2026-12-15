@@ -275,3 +275,63 @@ func TestConcurrentAwaitsDoNotConsumeEachOthersResults(t *testing.T) {
 		}
 	}
 }
+
+// TestReadFreshWaitsForTheDeviceAndCachesTheAnswer covers the T3 read (#443-Z5): the GPV is
+// handed out on the device's next turn, ReadFresh returns once it answers, and the values are
+// in the parameter cache for the collector to read.
+func TestReadFreshWaitsForTheDeviceAndCachesTheAnswer(t *testing.T) {
+	store := newFakeStore()
+	store.writability[testCanonicalID] = true
+	srv := NewServer("0.0.0.0:7547", store)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	postSOAP(t, ts.URL, informXML)
+
+	done := make(chan bool, 1)
+	go func() { done <- srv.ReadFresh(testCanonicalID, []string{testRSPPath}, 2*time.Second) }()
+	time.Sleep(50 * time.Millisecond)
+
+	status, body := postSOAP(t, ts.URL, "")
+	if status != http.StatusOK || !strings.Contains(body, "cwmp:GetParameterValues") {
+		t.Fatalf("fresh read not handed out: status=%d body=%s", status, body)
+	}
+	postSOAP(t, ts.URL, gpvRespXML)
+	if !<-done {
+		t.Fatal("ReadFresh timed out although the device answered")
+	}
+	if got := store.GetParams(testCanonicalID, []string{testRSPPath})[testRSPPath]; got != "-8" {
+		t.Fatalf("cached value = %q, want -8", got)
+	}
+}
+
+// TestReadFreshDropsALateAnswer: once ReadFresh has given up, nobody waits for the answer, and
+// its values are cached on arrival anyway. Parking it in the session's results channel would make
+// every later Await spin on it until its own deadline.
+func TestReadFreshDropsALateAnswer(t *testing.T) {
+	store := newFakeStore()
+	store.writability[testCanonicalID] = true
+	srv := NewServer("0.0.0.0:7547", store)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	postSOAP(t, ts.URL, informXML)
+
+	if srv.ReadFresh(testCanonicalID, []string{testRSPPath}, 50*time.Millisecond) {
+		t.Fatal("ReadFresh reported an answer the device never sent")
+	}
+	postSOAP(t, ts.URL, "")
+	postSOAP(t, ts.URL, gpvRespXML) // the late answer
+	if n := len(srv.session(testCanonicalID).results); n != 0 {
+		t.Fatalf("late read answer parked in the results channel (%d queued)", n)
+	}
+	if got := store.GetParams(testCanonicalID, []string{testRSPPath})[testRSPPath]; got != "-8" {
+		t.Fatalf("late answer not cached: %q", got)
+	}
+}
+
+func TestReadFreshSkipsADeviceNeverOnboarded(t *testing.T) {
+	srv := NewServer("0.0.0.0:7547", newFakeStore())
+	start := time.Now()
+	if srv.ReadFresh("never-seen", []string{testRSPPath}, time.Second) || time.Since(start) > 100*time.Millisecond {
+		t.Fatal("ReadFresh must return false at once for a device with no session address")
+	}
+}

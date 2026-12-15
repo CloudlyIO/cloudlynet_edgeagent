@@ -8,6 +8,9 @@ import (
 	"time"
 )
 
+// readCommandPrefix marks the CommandID of a ReadFresh task (Server.ReadFresh).
+const readCommandPrefix = "read:"
+
 // Session is a per-device CWMP state machine. A CWMP session is a sequence of
 // HTTP POSTs: Inform → InformResponse → (the CPE's own RPCs, incl. ATC) →
 // empty POST → (the ACS's turn: our queued GPV/SPV/GPN/Reboot) → 204. The ATC
@@ -206,6 +209,12 @@ func (s *Session) deliver(res TaskResult) {
 			return
 		default:
 		}
+	}
+	if !ok && strings.HasPrefix(res.CommandID, readCommandPrefix) {
+		// A ReadFresh waiter registers before its task is queued, so no waiter means it gave
+		// up. Its values are already cached; parked here, the answer would only make every
+		// later Await take it and put it back until that Await's deadline.
+		return
 	}
 	select {
 	case s.results <- res:
