@@ -297,6 +297,12 @@ after it changes, then rebuild the testsuite image.
 `acs` and `acsftp` are currently behaviour-equivalent (both hit the lighter health handler); the two
 names exist to signal intent (CWMP-only focus vs. CWMP+FTP against a real cloud).
 
+Both modes also serve two test-only device endpoints on `:9000`. `/device/params` writes or reads
+device parameters (the e2e uses it to degrade SINR). `/device/reject` makes the device refuse writes:
+POST `{"paths": [...]}` replaces the list (`[]` clears it), GET returns it, and a refused
+SetParameterValues answers with CWMP fault 9008 and changes nothing. The list is empty by default.
+In fleet mode both need `?device=<serial or cwmp_id>`.
+
 ## Validating against the real platform
 
 `full` mode is self-contained. To validate the live config loop against a **real** CloudlyNet cloud — "add

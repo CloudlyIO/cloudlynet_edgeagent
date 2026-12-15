@@ -14,6 +14,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/cookiejar"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +43,7 @@ const (
 type device struct {
 	mu          sync.Mutex
 	params      map[string]string
+	rejects     map[string]bool // paths an SPV is refused for (/device/reject); empty by default
 	informsSent int64
 	pendingXfer int64
 	lastXfer    atomic.Value // most recent xfer, announced by the next ATC
@@ -205,8 +207,18 @@ func deviceParamsHandler(dev *device) http.HandlerFunc {
 // no safe default, and a demo script that forgot the selector would silently
 // degrade the wrong femtocell with a 200 OK.
 func deviceParamsMux(devices []*device) http.HandlerFunc {
+	return perDeviceMux(devices, deviceParamsHandler)
+}
+
+// deviceRejectMux routes /device/reject the same way as /device/params.
+func deviceRejectMux(devices []*device) http.HandlerFunc {
+	return perDeviceMux(devices, deviceRejectHandler)
+}
+
+// perDeviceMux is the ?device= selector both per-device endpoints share.
+func perDeviceMux(devices []*device, handlerFor func(*device) http.HandlerFunc) http.HandlerFunc {
 	if len(devices) == 1 {
-		return deviceParamsHandler(devices[0])
+		return handlerFor(devices[0])
 	}
 	serials := make([]string, len(devices))
 	for i, d := range devices {
@@ -224,7 +236,7 @@ func deviceParamsMux(devices []*device) http.HandlerFunc {
 		}
 		for _, d := range devices {
 			if d.serial == sel || d.cwmpID == sel {
-				deviceParamsHandler(d)(w, r)
+				handlerFor(d)(w, r)
 				return
 			}
 		}
@@ -251,6 +263,77 @@ func (d *device) set(writes [][2]string) {
 	for _, w := range writes {
 		d.params[w[0]] = w[1]
 	}
+}
+
+// deviceRejectHandler serves /device/reject - makes the device refuse writes, so a test can
+// exercise a revert the device rejects (#465).
+//
+//	POST body {"paths": ["<full TR-069 path>", ...]}  -> replaces the list; [] clears it
+//	GET                                                -> {"ok": true, "paths": [...]}
+//
+// A refused SetParameterValues answers with a CWMP fault (spvFaultEnvelope) and writes nothing.
+// `paths` is required: `{}` reading as "clear" would let a typo in a test's cleanup leave the
+// device refusing writes for the next test, silently.
+func deviceRejectHandler(dev *device) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			var body struct {
+				Paths *[]string `json:"paths"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Paths == nil {
+				msg := `body must be {"paths": [...]}`
+				if err != nil {
+					msg = err.Error()
+				}
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": msg})
+				return
+			}
+			dev.setRejects(*body.Paths)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "paths": dev.rejectList()})
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "paths": dev.rejectList()})
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}
+}
+
+func (d *device) setRejects(paths []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.rejects = make(map[string]bool, len(paths))
+	for _, p := range paths {
+		d.rejects[p] = true
+	}
+}
+
+func (d *device) rejectList() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]string, 0, len(d.rejects))
+	for p := range d.rejects {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// answerSPV applies a SetParameterValues and returns the answer envelope. SPV is all-or-nothing
+// in CWMP, so one path on the reject list refuses the whole set and nothing is written.
+func answerSPV(d *device, msgID string, writes [][2]string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, w := range writes {
+		if d.rejects[w[0]] {
+			log.Printf("device %s: refusing SPV of %s (reject list)", d.serial, w[0])
+			return spvFaultEnvelope(msgID, w[0])
+		}
+	}
+	for _, w := range writes {
+		d.params[w[0]] = w[1]
+	}
+	return spvResponseEnvelope(msgID)
 }
 
 func (d *device) incInform() { atomic.AddInt64(&d.informsSent, 1) }
@@ -357,8 +440,7 @@ func runSession(client *http.Client, agentURL string, dev *device, m *manifest) 
 		case "gpv":
 			post(client, agentURL, gpvResponseEnvelope(msgID, dev.get(req.paths), m))
 		case "spv":
-			dev.set(req.writes)
-			post(client, agentURL, spvResponseEnvelope(msgID))
+			post(client, agentURL, answerSPV(dev, msgID, req.writes))
 		case "gpn":
 			prefix := ""
 			if len(req.paths) > 0 {

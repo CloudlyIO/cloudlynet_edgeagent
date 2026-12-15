@@ -72,7 +72,8 @@ never put real device serials or real network cell ids in tracked files.
 | FTP upload loop | one per device with its own loggen cycle state; log content + filenames identity-rewritten to the owning device; each device deletes only its own uploads older than `ftp.retention` |
 | Connection request | one listener per device on port **30005 + index** (device 0 keeps the historical `:30005`); each device's store `Device.ManagementServer.ConnectionRequestURL` and its Inform advertise its own port (host from `NANOLINK_CR_HOST`, default the container hostname) |
 | Start stagger | deterministic `index * 700ms` offset per device so N devices don't thundering-herd the agent; device 0 starts immediately |
-| `/device/params` | optional `?device=<serial or cwmp_id>` selector (default: first device); unknown selector → 404 |
+| `/device/params` | `?device=<serial or cwmp_id>` selector, required in fleet mode (400 without it, see `TestFleetDeviceParamsSelectorRoutesBySerial`); unknown selector → 404 |
+| `/device/reject` | same `?device=` selector as `/device/params`; the list is per device and empty by default |
 
 Note: the agent resolves the connection-request URL per device (`CWMP_CR_URL_OVERRIDE` >
 the device's advertised `ConnectionRequestURL` > `deviceIP:30005`), so each fleet device's own
