@@ -178,6 +178,7 @@ func cloudMux(st *state, devices ...*device) http.Handler {
 	// device it IS the historical deviceParamsHandler; with a fleet it adds an
 	// optional ?device=<serial|cwmp_id> selector.
 	mux.HandleFunc("/device/params", deviceParamsMux(devices))
+	mux.HandleFunc("/device/reject", deviceRejectMux(devices))
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		st.mu.Lock()
 		defer st.mu.Unlock()
@@ -450,6 +451,7 @@ func acsHealthMuxFleet(devices []*device, ftpDir, mode, agentURL string) http.Ha
 	mux := http.NewServeMux()
 	// Fault injection / read-back. This is the mode EPIC-5's e2e and rollback demo run in.
 	mux.HandleFunc("/device/params", deviceParamsMux(devices))
+	mux.HandleFunc("/device/reject", deviceRejectMux(devices))
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		// Count every real upload shape the emulator now emits: the routine
 		// periodic feed (Log_*.gz / ErrorLog_*.gz) plus any reboot-dump .tgz.

@@ -102,6 +102,20 @@ func spvResponseEnvelope(msgID string) string {
 	return wrap(msgID, `<cwmp:SetParameterValuesResponse><Status>0</Status></cwmp:SetParameterValuesResponse>`)
 }
 
+// spvFaultEnvelope refuses a SetParameterValues: 9008, "Attempt to set a non-writable parameter".
+// A real CPE often puts 9003 at the top and 9008 per parameter; the agent surfaces only the
+// top-level FaultString (as "device rejected write: <text>"), so the mock names the path there too.
+func spvFaultEnvelope(msgID, path string) string {
+	p := xmlEscape(path)
+	inner := `<soapenv:Fault><faultcode>Client</faultcode><faultstring>CWMP fault</faultstring><detail>` +
+		`<cwmp:Fault><FaultCode>9008</FaultCode>` +
+		`<FaultString>Attempt to set a non-writable parameter: ` + p + `</FaultString>` +
+		`<SetParameterValuesFault><ParameterName>` + p + `</ParameterName><FaultCode>9008</FaultCode>` +
+		`<FaultString>Attempt to set a non-writable parameter</FaultString></SetParameterValuesFault>` +
+		`</cwmp:Fault></detail></soapenv:Fault>`
+	return wrap(msgID, inner)
+}
+
 // gpnResponseEnvelope answers the first-contact writability walk, scoped to the
 // requested ParameterPath (CWMP GetParameterNames semantics — the old stub
 // ignored it and dumped the whole store). The managed snapshot paths are
